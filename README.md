@@ -127,7 +127,6 @@ The adaptive cache logic works as follows:
 ## Author
 
 **Fenil Shah (25CS06020)**
-**Priyanka Kundu (25CS06011)**
 
 ---
 
