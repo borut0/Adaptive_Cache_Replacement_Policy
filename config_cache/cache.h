@@ -131,7 +131,8 @@ struct cache_blk_t
 				   pre-decode data or physical page address */
 
   /* ----- new field --- */
-  unsigned int access_count; /* for LFU (counts hits to this block) */
+  unsigned int access_count; /* LFU references, including the allocating miss */
+  unsigned long inserted_at; /* insertion order, independent of recency */
 
 
 
@@ -171,6 +172,8 @@ struct cache_t
    unsigned long total_accesses; /* global counter for periodic resets */
    /* optional stat: how many times adaptive switched */
    counter_t adaptive_switches;
+   enum cache_policy last_active_policy;
+   int active_policy_initialized;
 
 
 

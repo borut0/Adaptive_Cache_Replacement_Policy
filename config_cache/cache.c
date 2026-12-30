@@ -200,6 +200,27 @@ static enum cache_policy adaptive_select_policy(struct cache_t *cp)
     return Random;
 }
 
+/* Common completion accounting: called by misses, hits, and fast hits.
+   Traverse linked blocks, not blks[w]: the blocks have a variable-size stride. */
+static void finish_access(struct cache_t *cp)
+{
+    int s;
+    struct cache_blk_t *blk;
+    if ((cp->total_accesses & 0xFFFUL) != 0)
+        return;
+    cp->seq_accesses >>= 1;
+    cp->reuse_accesses >>= 1;
+    cp->random_accesses >>= 1;
+    for (s = 0; s < cp->nsets; s++)
+        for (blk = cp->sets[s].way_head; blk; blk = blk->way_next)
+            blk->access_count >>= 1;
+}
+
+static void count_reference(struct cache_blk_t *blk)
+{
+    if (blk->access_count != UINT_MAX)
+        blk->access_count++;
+}
 
 
 
@@ -373,12 +394,7 @@ cache_create(char *name,		/* name of the cache */
 	cp->total_accesses = 0;
 	cp->adaptive_switches = 0;
 
-/* initialize and per-block access_count */
-	for (int s = 0; s < cp->nsets; s++) {
-    		for (int w = 0; w < cp->assoc; w++) {
-        		cp->sets[s].blks[w].access_count = 0;
-    		}
-	}
+  /* Block metadata is zeroed with the block allocation below. */
 
 
   /* initialize user parameters */
@@ -513,6 +529,9 @@ cache_config(struct cache_t *cp,	/* cache instance */
 	  cp->policy == LRU ? "LRU"
 	  : cp->policy == Random ? "Random"
 	  : cp->policy == FIFO ? "FIFO"
+	  : cp->policy == MRU ? "MRU"
+	  : cp->policy == LFU ? "LFU"
+	  : cp->policy == ADAPTIVE ? "Adaptive"
 	  : (abort(), ""));
 }
 
@@ -545,6 +564,9 @@ cache_reg_stats(struct cache_t *cp,	/* cache instance */
   sprintf(buf, "%s.invalidations", name);
   stat_reg_counter(sdb, buf, "total number of invalidations",
 		 &cp->invalidations, 0, NULL);
+  sprintf(buf, "%s.adaptive_switches", name);
+  stat_reg_counter(sdb, buf, "changes of adaptive policy after initial selection",
+                   &cp->adaptive_switches, 0, NULL);
   sprintf(buf, "%s.miss_rate", name);
   sprintf(buf1, "%s.misses / %s.accesses", name, name);
   stat_reg_formula(sdb, buf, "miss rate (i.e., misses/ref)", buf1, NULL);
@@ -608,6 +630,12 @@ cache_access(struct cache_t *cp,	/* cache to access */
   enum cache_policy active_policy = cp->policy;
   if (cp->policy == ADAPTIVE)
     active_policy = adaptive_select_policy(cp);
+  if (cp->policy == ADAPTIVE) {
+    if (cp->active_policy_initialized && cp->last_active_policy != active_policy)
+      cp->adaptive_switches++;
+    cp->last_active_policy = active_policy;
+    cp->active_policy_initialized = 1;
+  }
 
 
 
@@ -632,7 +660,8 @@ cache_access(struct cache_t *cp,	/* cache to access */
   /* permissions are checked on cache misses */
 
   /* check for a fast hit: access to same block */
-  if (CACHE_TAGSET(cp, addr) == cp->last_tagset)
+  if (cp->last_blk && (cp->last_blk->status & CACHE_BLK_VALID)
+      && CACHE_TAGSET(cp, addr) == cp->last_tagset)
     {
       /* hit in the same block */
       blk = cp->last_blk;
@@ -673,19 +702,27 @@ cache_access(struct cache_t *cp,	/* cache to access */
      the appropriate place in the way list */
     /* choose active policy (already computed earlier as active_policy) */
 
-  switch (active_policy) {
+  /* Fill all invalid ways before evicting a resident block, for every policy. */
+  for (repl = cp->sets[set].way_tail; repl; repl = repl->way_prev)
+    if (!(repl->status & CACHE_BLK_VALID))
+      break;
+  if (!repl) switch (active_policy) {
 
   case LRU:
     /* evict least recently used (tail), then move it to head on insertion */
     repl = cp->sets[set].way_tail;
-    /* keep LRU semantics on re-link */
-    update_way_list(&cp->sets[set], repl, Head);
     break;
 
   case FIFO:
-    /* FIFO: evict the oldest (tail), but DO NOT reorder on hits (true FIFO) */
+    /* Insertion age is separate from the recency chain, including when
+       the adaptive selector switches into FIFO after another policy. */
     repl = cp->sets[set].way_tail;
-    /* do NOT call update_way_list here for FIFO */
+    {
+      struct cache_blk_t *b;
+      for (b = cp->sets[set].way_head; b; b = b->way_next)
+        if (b->inserted_at < repl->inserted_at)
+          repl = b;
+    }
     break;
 
   case Random:
@@ -698,9 +735,6 @@ cache_access(struct cache_t *cp,	/* cache to access */
   case MRU:
     /* evict most recently used: the head */
     repl = cp->sets[set].way_head;
-    /* we may keep the list consistent by moving the chosen victim to Head
-       (existing helper does that), though semantics for MRU often don't need it */
-    update_way_list(&cp->sets[set], repl, Head);
     break;
 
   case LFU:
@@ -724,6 +758,12 @@ cache_access(struct cache_t *cp,	/* cache to access */
   default:
     panic("bogus replacement policy (active)");
   }
+
+  /* Keep recency current under every policy, so a policy switch has valid
+     history. FIFO uses inserted_at and is unaffected by hit reordering. */
+  update_way_list(&cp->sets[set], repl, Head);
+  repl->access_count = 1;
+  repl->inserted_at = cp->total_accesses;
 
  
 
@@ -792,6 +832,7 @@ cache_access(struct cache_t *cp,	/* cache to access */
     link_htab_ent(cp, &cp->sets[set], repl);
 
   /* return latency of the operation */
+  finish_access(cp);
   return lat;
 
 
@@ -811,30 +852,16 @@ cache_access(struct cache_t *cp,	/* cache to access */
     blk->status |= CACHE_BLK_DIRTY;
 
     /* increment per-block LFU counter (for LFU policy) */
-  blk->access_count++;
+  count_reference(blk);
 
-  /* If active policy is LRU (or active policy implies LRU semantics),
-     move this block to MRU (head). If active policy is FIFO, we DO NOT
-     move block on hits (true FIFO behavior). */
-  if (blk->way_prev && active_policy == LRU)
+  /* Maintain recency even while FIFO/LFU/Random is selected. FIFO uses
+     separate insertion timestamps, so its eviction order is unchanged. */
+  if (blk->way_prev)
     {
       /* move this block to head of the way (MRU) list */
       update_way_list(&cp->sets[set], blk, Head);
     }
 
-static unsigned long debug_tick = 0;
-if ((++debug_tick % 50000) == 0 && cp->policy == ADAPTIVE) {
-   const char *pname = "UNK";
-   switch (active_policy) {
-     case LRU: pname = "LRU"; break;
-     case FIFO: pname = "FIFO"; break;
-     case LFU: pname = "LFU"; break;
-     case MRU: pname = "MRU"; break;
-     case Random: pname = "RND"; break;
-     default: break;
-   }
-   fprintf(stderr, "[ADAPTIVE] selected %s at access %lu\n", pname, cp->total_accesses);
-}
 
 
   /* tag is unchanged, so hash links (if they exist) are still valid */
@@ -848,6 +875,7 @@ if ((++debug_tick % 50000) == 0 && cp->policy == ADAPTIVE) {
     *udata = blk->user_data;
 
   /* return first cycle data is available to access */
+  finish_access(cp);
   return (int) MAX(cp->hit_latency, (blk->ready - now));
 
  cache_fast_hit: /* fast hit handler */
@@ -877,23 +905,10 @@ if ((++debug_tick % 50000) == 0 && cp->policy == ADAPTIVE) {
   cp->last_tagset = CACHE_TAGSET(cp, addr);
   cp->last_blk = blk;
 
-    /* perform replacement and update stats ... */
-  /* (your existing logic) */
-
-  /* decay / age counters every X accesses (tune X) */
-  if ((cp->total_accesses & 0xFFF) == 0) { /* every 4096 accesses */
-    /* decay pattern detectors */
-    cp->seq_accesses >>= 1;
-    cp->reuse_accesses >>= 1;
-    cp->random_accesses >>= 1;
-
-    /* decay per-block LFU counters */
-    for (int s = 0; s < cp->nsets; s++) {
-      for (int w = 0; w < cp->assoc; w++) {
-        cp->sets[s].blks[w].access_count >>= 1;
-      }
-    }
-  }
+  count_reference(blk);
+  if (blk->way_prev)
+    update_way_list(&cp->sets[set], blk, Head);
+  finish_access(cp);
 
   /* return first cycle data is available to access */
   return (int) MAX(cp->hit_latency, (blk->ready - now));
